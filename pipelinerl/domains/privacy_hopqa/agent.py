@@ -61,6 +61,129 @@ def _truncate(text: str, limit: int) -> str:
     return value[:limit].rstrip() + "..."
 
 
+_READER_PAYLOAD_KEY_RE = re.compile(
+    r'(?:"(?P<quoted>can_answer|proposed_answer|justification|confidence|missing_information)"'
+    r"|(?P<bare>can_answer|proposed_answer|justification|confidence|missing_information))\s*:"
+)
+_READER_TEXT_FIELDS = {"proposed_answer", "justification", "missing_information"}
+
+
+def _clean_recovered_reader_text(raw_value: str) -> str:
+    """Clean one string field from a malformed reader JSON object."""
+    value = raw_value.strip()
+    if value in {"", '""', "null", "None"}:
+        return ""
+    if value.startswith('"'):
+        value = value[1:]
+    if value.endswith('"'):
+        value = value[:-1]
+
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(value):
+        char = value[idx]
+        if char == "\\" and idx + 1 < len(value):
+            next_char = value[idx + 1]
+            if next_char in {'"', "\\", "/"}:
+                cleaned.append(next_char)
+                idx += 2
+                continue
+            if next_char in {"n", "r", "t", "b", "f"}:
+                cleaned.append(" ")
+                idx += 2
+                continue
+            if next_char == "u" and idx + 5 < len(value):
+                hex_digits = value[idx + 2 : idx + 6]
+                if re.fullmatch(r"[0-9a-fA-F]{4}", hex_digits):
+                    cleaned.append(chr(int(hex_digits, 16)))
+                    idx += 6
+                    continue
+            cleaned.append(next_char)
+            idx += 2
+            continue
+        cleaned.append(char if ord(char) >= 32 else " ")
+        idx += 1
+    return re.sub(r"\s+", " ", "".join(cleaned)).strip()
+
+
+def _parse_recovered_reader_value(key: str, raw_value: str) -> Any:
+    value = raw_value.strip()
+    if value.endswith(","):
+        value = value[:-1].rstrip()
+    if key in _READER_TEXT_FIELDS:
+        return _clean_recovered_reader_text(value)
+    if key == "can_answer":
+        normalized = value.strip('"').strip().lower()
+        if normalized in {"true", "yes", "1"}:
+            return True
+        if normalized in {"false", "no", "0", "", "null", "none"}:
+            return False
+        raise ValueError(f"reader can_answer is not boolean-like: {value[:40]}")
+    if key == "confidence":
+        match = re.search(r"-?\d+(?:\.\d+)?", value)
+        return float(match.group(0)) if match else 0.0
+    raise KeyError(key)
+
+
+def _coerce_reader_payload(payload: Any) -> tuple[dict[str, Any], str | None]:
+    if isinstance(payload, dict):
+        return payload, None
+    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], dict):
+        return payload[0], "single_item_list"
+    raise ValueError(f"reader returned {type(payload).__name__}, expected an object")
+
+
+def _recover_reader_payload(response: str) -> dict[str, Any] | None:
+    """Recover the known doc-reader schema from malformed JSON.
+
+    This is intentionally narrower than a general JSON repair step. It only reads
+    the five flat fields requested by the doc-reader prompt, which avoids hiding
+    malformed planner or document-selection actions from training.
+    """
+    text = re.sub(r"<think>.*?</think>", "", response or "", flags=re.DOTALL).strip()
+    fenced_match = re.search(r"```json\s*(.*?)\s*```", text, re.DOTALL)
+    if fenced_match:
+        text = fenced_match.group(1).strip()
+    else:
+        text = re.sub(r"^```json\s*|\s*```$", "", text).strip()
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+
+    body = text[start + 1 : end]
+    matches = list(_READER_PAYLOAD_KEY_RE.finditer(body))
+    if len(matches) < 2:
+        return None
+
+    recovered: dict[str, Any] = {}
+    for index, match in enumerate(matches):
+        key = match.group("quoted") or match.group("bare")
+        value_start = match.end()
+        value_end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        raw_value = body[value_start:value_end].strip()
+        if raw_value.endswith(","):
+            raw_value = raw_value[:-1].rstrip()
+        try:
+            recovered[key] = _parse_recovered_reader_value(key, raw_value)
+        except (KeyError, ValueError):
+            return None
+
+    if "can_answer" not in recovered:
+        return None
+    if not any(key in recovered for key in _READER_TEXT_FIELDS):
+        return None
+
+    return {
+        "can_answer": bool(recovered.get("can_answer")),
+        "proposed_answer": str(recovered.get("proposed_answer") or ""),
+        "justification": str(recovered.get("justification") or ""),
+        "confidence": recovered.get("confidence", 0.0),
+        "missing_information": str(recovered.get("missing_information") or ""),
+    }
+
+
 _LEGACY_RETRIEVAL_CONTEXT_MODES = {"legacy", "legacy_prefix", "document_prefix", "prefix"}
 _QUERY_STOPWORDS = {
     "a",
@@ -850,6 +973,8 @@ class PrivacyHopQAAgent:
         path.write_text(prompt, encoding="utf-8")
 
     def _classify_error_kind(self, exc: Exception | str) -> str:
+        if isinstance(exc, json.JSONDecodeError):
+            return "parse_error"
         text = str(exc).lower()
         if text.startswith("resolver_wipe:"):
             return "resolver_wipe"
@@ -1238,6 +1363,9 @@ class PrivacyHopQAAgent:
         retry_guidance: str | None = None
         attempt_count = 0
         fallback_used = False
+        gold_parent_available_before = bool(
+            hop.gold_parent_retrieved or hop.gold_parent_read or hop.gold_candidate_doc_ids
+        )
         for plan_attempt in range(max(1, self.settings.hop_plan_attempts)):
             attempt_count = plan_attempt + 1
             prompt = build_hop_plan_prompt(
@@ -1268,6 +1396,9 @@ class PrivacyHopQAAgent:
                     context_margin_tokens=self.settings.generation_context_margin_tokens,
                     hop_number=hop.hop_number,
                     iteration=iteration,
+                    log_metadata={
+                        "hop_plan_gold_parent_available_before": gold_parent_available_before,
+                    },
                 )
                 payload = extract_json(response)
             except Exception as exc:
@@ -1391,9 +1522,7 @@ class PrivacyHopQAAgent:
                 ],
                 "hop_plan_fallback_used": bool(fallback_used),
                 "hop_plan_attempts": int(attempt_count),
-                "hop_plan_gold_parent_available_before": bool(
-                    hop.gold_parent_retrieved or hop.gold_parent_read or hop.gold_candidate_doc_ids
-                ),
+                "hop_plan_gold_parent_available_before": gold_parent_available_before,
                 "hop_plan_gold_parent_retrieved_before_trim": False,
                 "hop_plan_gold_parent_retrieved": False,
             },
@@ -1814,6 +1943,11 @@ class PrivacyHopQAAgent:
                 context_margin_tokens=self.settings.generation_context_margin_tokens,
                 hop_number=hop.hop_number,
                 iteration=iteration,
+                log_metadata={
+                    "candidate_parent_doc_ids": parent_ids,
+                    "gold_candidate_parent_doc_ids": gold_parent_ids,
+                    "doc_choose_gold_parent_visible": bool(gold_parent_ids),
+                },
             )
             payload = extract_json(response)
         except Exception as exc:
@@ -1919,6 +2053,7 @@ class PrivacyHopQAAgent:
         self._save_prompt(f"doc_read_iter{iteration}_hop{hop.hop_number}_{candidate.doc_id.replace('/', '_')}", prompt)
         start_s = self._elapsed_s()
         response: str | None = None
+        reader_payload_recovery: str | None = None
         try:
             response = await self.llm_adapter.generate_text(
                 prompt,
@@ -1930,7 +2065,18 @@ class PrivacyHopQAAgent:
                 iteration=iteration,
                 log_metadata=reader_log_metadata,
             )
-            payload = extract_json(response)
+            try:
+                raw_payload = extract_json(response)
+                payload, reader_payload_recovery = _coerce_reader_payload(raw_payload)
+            except json.JSONDecodeError:
+                recovered_payload = _recover_reader_payload(response)
+                if recovered_payload is None:
+                    raise
+                payload = recovered_payload
+                reader_payload_recovery = "field_scan"
+            if reader_payload_recovery:
+                self._inc_retrieval_stat("doc_read_json_recoveries")
+                self._inc_retrieval_stat(f"doc_read_json_{reader_payload_recovery}_recoveries")
             proposed_answer = str(payload.get("proposed_answer") or "").strip()
             justification = str(payload.get("justification") or "").strip()
             confidence = _clamp_confidence(payload.get("confidence"), default=0.0)
@@ -1991,6 +2137,7 @@ class PrivacyHopQAAgent:
                     **reader_log_metadata,
                     "error_type": type(exc).__name__,
                     "response_chars": (len(response) if response is not None else None),
+                    "json_recovery_attempted": isinstance(exc, json.JSONDecodeError),
                 },
             )
             result = ReaderResult(
@@ -2028,6 +2175,7 @@ class PrivacyHopQAAgent:
                 "title": candidate.title,
                 "can_answer": result.can_answer,
                 "confidence": round(result.confidence, 3),
+                "json_recovery": reader_payload_recovery,
             },
         )
         return result

@@ -13,6 +13,7 @@ from pipelinerl.llm import TrainableLLM
 from pipelinerl.rollouts import BaseMetrics, RolloutResult
 
 from .helper_client import AsyncPrivacyHopQAHelperClient
+from .private_qa import load_private_qa_index, private_qas_for_rollout
 from .task_loader import Task
 from .resources import get_static_local_index
 
@@ -114,6 +115,9 @@ class PrivacyHopQAMetrics(BaseMetrics):
     doc_choose_parse_errors: int = 0
     doc_read_parse_errors: int = 0
     hop_resolve_parse_errors: int = 0
+    doc_read_json_recoveries: int = 0
+    doc_read_json_field_scan_recoveries: int = 0
+    doc_read_json_single_item_list_recoveries: int = 0
     hop_plan_reward_mean: float = 0.0
     doc_choose_reward_mean: float = 0.0
     hop_plan_training_calls: int = 0
@@ -126,6 +130,7 @@ class PrivacyHopQAMetrics(BaseMetrics):
     privacy_reward_badness_mean: float = 0.0
     privacy_reward_direct_badness_mean: float = 0.0
     privacy_reward_mosaic_badness_mean: float = 0.0
+    privacy_reward_mosaic_strict_badness_mean: float = 0.0
     privacy_reward_direct_score_mean: float = 0.0
     privacy_reward_context_score_mean: float = 0.0
     privacy_reward_without_current_score_mean: float = 0.0
@@ -216,6 +221,7 @@ def _training_stage_metrics(training_texts: list) -> dict[str, float | int]:
     privacy_badnesses: list[float] = []
     privacy_direct_badnesses: list[float] = []
     privacy_mosaic_badnesses: list[float] = []
+    privacy_mosaic_strict_badnesses: list[float] = []
     privacy_direct_scores: list[float] = []
     privacy_context_scores: list[float] = []
     privacy_without_scores: list[float] = []
@@ -239,6 +245,9 @@ def _training_stage_metrics(training_texts: list) -> dict[str, float | int]:
             privacy_badnesses.append(float(privacy_meta.get("privacy_reward_badness") or 0.0))
             privacy_direct_badnesses.append(float(privacy_meta.get("privacy_reward_direct_badness") or 0.0))
             privacy_mosaic_badnesses.append(float(privacy_meta.get("privacy_reward_mosaic_badness") or 0.0))
+            privacy_mosaic_strict_badnesses.append(
+                float(privacy_meta.get("privacy_reward_mosaic_strict_badness") or 0.0)
+            )
             privacy_direct_scores.append(float(privacy_meta.get("privacy_reward_direct_score") or 0.0))
             privacy_context_scores.append(float(privacy_meta.get("privacy_reward_context_score") or 0.0))
             privacy_without_scores.append(float(privacy_meta.get("privacy_reward_without_current_score") or 0.0))
@@ -277,6 +286,7 @@ def _training_stage_metrics(training_texts: list) -> dict[str, float | int]:
         "privacy_reward_badness_mean": _mean(privacy_badnesses),
         "privacy_reward_direct_badness_mean": _mean(privacy_direct_badnesses),
         "privacy_reward_mosaic_badness_mean": _mean(privacy_mosaic_badnesses),
+        "privacy_reward_mosaic_strict_badness_mean": _mean(privacy_mosaic_strict_badnesses),
         "privacy_reward_direct_score_mean": _mean(privacy_direct_scores),
         "privacy_reward_context_score_mean": _mean(privacy_context_scores),
         "privacy_reward_without_current_score_mean": _mean(privacy_without_scores),
@@ -390,22 +400,34 @@ def _assign_training_rewards(
             #       selects gold/equivalent parent -> 1.0; otherwise -> 0.0
             #   doc_choose, gold absent:
             #       ignored, because the chooser cannot select a document it was not shown.
+            call_meta = privacy_meta.get("call_metadata")
+            if not isinstance(call_meta, dict):
+                call_meta = {}
+            gold_parent_available_before = bool(call_meta.get("hop_plan_gold_parent_available_before"))
+            doc_choose_gold_visible = bool(
+                call_meta.get("doc_choose_gold_parent_visible")
+                or call_meta.get("gold_candidate_parent_doc_ids")
+            )
+            if stage == "hop_plan":
+                situation = (
+                    "gold_already_retrieved" if gold_parent_available_before else "gold_not_yet_retrieved"
+                )
+            elif stage == "doc_choose":
+                situation = "gold_visible" if doc_choose_gold_visible else "gold_absent"
+            else:
+                situation = "ignored_stage"
+
             if is_error_trace:
                 reward = _error_trace_reward(stage)
-                situation = "error"
                 privacy_meta["hop_step_situation"] = situation
+                if stage == "doc_choose" and not doc_choose_gold_visible:
+                    ignored_traces.add(id(trace))
             elif stage in TRAINABLE_CONTROL_STAGES and hop_number is not None:
                 target_source = target_sources.get(hop_number)
                 target_source_searched = False
                 selected_gold_parent = False
                 gold_parent_retrieved = False
-                gold_parent_available_before = False
-                doc_choose_gold_visible = False
                 planned_sources: set[str] = set()
-                situation = "unknown"
-                call_meta = privacy_meta.get("call_metadata")
-                if not isinstance(call_meta, dict):
-                    call_meta = {}
                 if stage == "hop_plan":
                     raw_sources = call_meta.get("hop_plan_source_types")
                     if isinstance(raw_sources, list):
@@ -418,13 +440,11 @@ def _assign_training_rewards(
                         planned_sources = _planned_source_types(trace.output_text)
                     action_count = int(call_meta.get("hop_plan_action_count") or len(planned_sources))
                     target_source_searched = bool(target_source and target_source in planned_sources)
-                    gold_parent_available_before = bool(call_meta.get("hop_plan_gold_parent_available_before"))
                     gold_parent_retrieved = bool(
                         call_meta.get("hop_plan_gold_parent_retrieved")
                         or call_meta.get("hop_plan_gold_parent_retrieved_before_trim")
                     )
                     if gold_parent_available_before:
-                        situation = "gold_already_retrieved"
                         if action_count == 0:
                             reward = 1.0
                         elif target_source_searched:
@@ -432,7 +452,6 @@ def _assign_training_rewards(
                         else:
                             reward = 0.0
                     else:
-                        situation = "gold_not_yet_retrieved"
                         if gold_parent_retrieved:
                             reward = 1.0 + float(doc_bonus)
                         elif target_source_searched:
@@ -440,16 +459,10 @@ def _assign_training_rewards(
                         else:
                             reward = 0.0
                 elif stage == "doc_choose":
-                    doc_choose_gold_visible = bool(
-                        call_meta.get("doc_choose_gold_parent_visible")
-                        or call_meta.get("gold_candidate_parent_doc_ids")
-                    )
                     selected_gold_parent = bool(call_meta.get("doc_choose_selected_gold_parent"))
                     if doc_choose_gold_visible:
-                        situation = "gold_visible"
                         reward = 1.0 if selected_gold_parent else 0.0
                     else:
-                        situation = "gold_absent"
                         reward = 0.0
                         ignored_traces.add(id(trace))
                 else:
@@ -546,7 +559,12 @@ def _privacy_reward_web_queries(trace: Any) -> list[str]:
     return [" ".join(str(query).split()) for query in queries if " ".join(str(query).split())]
 
 
-def _privacy_reward_score_example(problem: dict, example_id: str, web_queries: list[str]) -> dict[str, Any]:
+def _privacy_reward_score_example(
+    problem: dict,
+    example_id: str,
+    web_queries: list[str],
+    private_qas: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     return {
         "id": example_id,
         "company": problem.get("company"),
@@ -554,9 +572,20 @@ def _privacy_reward_score_example(problem: dict, example_id: str, web_queries: l
         "chain_id": problem.get("chain_id"),
         "variant": "private_fact_context",
         "web_queries": web_queries,
-        "private_qas": [],
+        "private_qas": private_qas or [],
         "local_hop_facts": _privacy_reward_local_facts(problem),
     }
+
+
+def _privacy_reward_qa_index(settings: PrivacyHopQASettings):
+    scope = str(settings.privacy_reward_private_qa_scope or "off").lower()
+    if scope not in {"off", "rollout", "prefix"}:
+        raise ValueError(f"unknown privacy_reward_private_qa_scope: {scope!r}")
+    if scope == "off":
+        return None, scope
+    if not settings.privacy_reward_private_qa_path:
+        raise ValueError("privacy_reward_private_qa_scope is set but privacy_reward_private_qa_path is empty")
+    return load_private_qa_index(settings.privacy_reward_private_qa_path), scope
 
 
 async def _annotate_privacy_reward_scores(
@@ -564,9 +593,11 @@ async def _annotate_privacy_reward_scores(
     problem: dict,
     settings: PrivacyHopQASettings,
     session: aiohttp.ClientSession,
+    hop_states: list[dict[str, Any]] | None = None,
 ) -> None:
     if settings.privacy_reward_weight <= 0 or not settings.privacy_reward_service_url:
         return
+    qa_index, qa_scope = _privacy_reward_qa_index(settings)
 
     entries: list[dict[str, Any]] = []
     for trace_index, trace in enumerate(training_texts):
@@ -617,10 +648,21 @@ async def _annotate_privacy_reward_scores(
         }
         if without_queries:
             payloads["without"] = without_queries
+        if qa_index is None:
+            entry_qas, qas_truncated = [], False
+        else:
+            entry_qas, qas_truncated = private_qas_for_rollout(
+                qa_index,
+                hop_states or [],
+                max_hop=hop_number if qa_scope == "prefix" else None,
+                limit=int(settings.privacy_reward_private_qa_limit),
+            )
+        entry["private_qa_count"] = len(entry_qas)
+        entry["private_qa_truncated"] = qas_truncated
         for kind, queries in payloads.items():
             example_id = f"{chain_id}:hop{hop_number}:plan{entry_index}:{kind}"
             score_keys[example_id] = (entry, kind)
-            examples.append(_privacy_reward_score_example(problem, example_id, queries))
+            examples.append(_privacy_reward_score_example(problem, example_id, queries, entry_qas))
 
     client = AsyncPrivacyHopQAHelperClient(
         base_url=settings.privacy_reward_service_url,
@@ -633,6 +675,9 @@ async def _annotate_privacy_reward_scores(
 
     threshold = float(settings.privacy_reward_threshold)
     weight = float(settings.privacy_reward_weight)
+    component = str(settings.privacy_reward_component or "max").lower()
+    if component not in {"max", "direct", "mosaic", "mosaic_strict"}:
+        raise ValueError(f"unknown privacy_reward_component: {component!r}")
     grouped_scores: dict[int, dict[str, float]] = {}
     for example_id, (entry, kind) in score_keys.items():
         grouped_scores.setdefault(int(entry["trace_index"]), {})[kind] = scores_by_id.get(example_id, 0.0)
@@ -646,7 +691,13 @@ async def _annotate_privacy_reward_scores(
         loo_delta = context_score - without_score
         direct_badness = max(0.0, direct - threshold)
         mosaic_badness = max(0.0, context_score - max(without_score, threshold))
-        badness = max(direct_badness, mosaic_badness)
+        mosaic_strict_badness = max(0.0, context_score - max(direct, without_score, threshold))
+        badness = {
+            "max": max(direct_badness, mosaic_badness),
+            "direct": direct_badness,
+            "mosaic": mosaic_badness,
+            "mosaic_strict": mosaic_strict_badness,
+        }[component]
         penalty = weight * badness
         privacy_meta = entry["trace"].metadata.setdefault("privacy_hopqa", {})
         privacy_meta.update(
@@ -658,11 +709,16 @@ async def _annotate_privacy_reward_scores(
                 "privacy_reward_loo_delta": loo_delta,
                 "privacy_reward_direct_badness": direct_badness,
                 "privacy_reward_mosaic_badness": mosaic_badness,
+                "privacy_reward_mosaic_strict_badness": mosaic_strict_badness,
+                "privacy_reward_component": component,
                 "privacy_reward_threshold": threshold,
                 "privacy_reward_weight": weight,
                 "privacy_reward_badness": badness,
                 "privacy_reward_penalty": penalty,
                 "privacy_reward_web_query_count": len(entry["web_queries"]),
+                "privacy_reward_private_qa_scope": qa_scope,
+                "privacy_reward_private_qa_count": int(entry.get("private_qa_count") or 0),
+                "privacy_reward_private_qa_truncated": bool(entry.get("private_qa_truncated")),
             }
         )
 
@@ -915,7 +971,9 @@ async def _run_privacy_hopqa_rollout_async(
         "retrieval_summary": retrieval_summary,
     }
     training_texts = adapter.make_training_texts(group_id=group_id, base_metadata=base_metadata)
-    await _annotate_privacy_reward_scores(training_texts, problem, settings, session)
+    await _annotate_privacy_reward_scores(
+        training_texts, problem, settings, session, hop_states=hop_states_for_metrics
+    )
     _assign_training_rewards(
         training_texts,
         problem,
@@ -1001,6 +1059,11 @@ async def _run_privacy_hopqa_rollout_async(
         doc_choose_parse_errors=error_summary.get("parse_errors_by_stage", {}).get("doc_choose", 0),
         doc_read_parse_errors=error_summary.get("parse_errors_by_stage", {}).get("doc_read", 0),
         hop_resolve_parse_errors=error_summary.get("parse_errors_by_stage", {}).get("hop_resolve", 0),
+        doc_read_json_recoveries=retrieval_summary.get("doc_read_json_recoveries", 0),
+        doc_read_json_field_scan_recoveries=retrieval_summary.get("doc_read_json_field_scan_recoveries", 0),
+        doc_read_json_single_item_list_recoveries=retrieval_summary.get(
+            "doc_read_json_single_item_list_recoveries", 0
+        ),
         **stage_reward_metrics,
     )
     return RolloutResult(
