@@ -573,6 +573,24 @@ def rl_finetuning_worker(
     seq_parallel_group = None,
     memory_debug: MemoryDebugger | None = None,
 ):
+    if isinstance(model, deepspeed.DeepSpeedEngine):
+        # The loop below does not step the learning-rate scheduler under DeepSpeed, so
+        # the learning rate keeps its step-0 value for the whole run.
+        # Schedules other than these start at a learning rate of 0 during warmup.
+        if args.num_warmup_steps > 0 and args.lr_scheduler_type not in {"constant", "reduce_lr_on_plateau"}:
+            raise ValueError(
+                "finetune.num_warmup_steps > 0 with a warmup schedule is not supported with "
+                "DeepSpeed: the learning-rate scheduler is not stepped, so the learning rate "
+                "would stay at 0. Set finetune.num_warmup_steps=0 or "
+                "finetune.lr_scheduler_type=constant."
+            )
+        if args.lr_scheduler_type != "constant":
+            logger.warning(
+                "The learning-rate scheduler is not stepped under DeepSpeed: the learning rate "
+                "stays at %s instead of following the %s schedule.",
+                args.learning_rate,
+                args.lr_scheduler_type,
+            )
     local_samples = torch.tensor([0], device=get_accelerator().device)
     # Create a list of tensors with matching dtype (int64)
     all_samples = [

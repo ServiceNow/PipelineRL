@@ -25,6 +25,11 @@ def _load_nlp() -> Language:
     return spacy.load(SPACY_MODEL_NAME)
 
 
+def _has_alnum(text: str) -> bool:
+    """True for tokens with any letter or digit, including codes such as XQZ42."""
+    return any(char.isalnum() for char in text)
+
+
 def _token_key(doc: Doc) -> tuple[str, ...]:
     return tuple(token.lower_ for token in doc if not token.is_space)
 
@@ -43,7 +48,7 @@ def _remove_token_ranges(
     ]
     outbound_query = "".join(token.text_with_ws for token in kept_tokens).strip()
     outbound_query = " ".join(outbound_query.split())
-    blocked = not any(token.is_alpha or token.like_num for token in kept_tokens)
+    blocked = not any(_has_alnum(token.text) for token in kept_tokens)
     return ("" if blocked else outbound_query), blocked
 
 
@@ -134,7 +139,7 @@ class SeenLocalQueryRedactor:
     def _add_span(self, text: str, label: str, source: str) -> None:
         phrase_doc = self._nlp.make_doc(str(text or "").strip())
         key = _token_key(phrase_doc)
-        if not key or not any(token.is_alpha or token.like_num for token in phrase_doc):
+        if not key or not any(_has_alnum(token.text) for token in phrase_doc):
             return
         details = self._spans.get(key)
         if details is None:

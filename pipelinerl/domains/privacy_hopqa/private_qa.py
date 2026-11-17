@@ -87,12 +87,17 @@ def load_private_qa_index(path: str | Path) -> dict[str, list[dict[str, Any]]]:
     return index
 
 
-def read_local_doc_keys(hop_states: list[dict[str, Any]], max_hop: int | None = None) -> list[str]:
+def read_local_doc_keys(
+    hop_states: list[dict[str, Any]],
+    max_hop: int | None = None,
+    index: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[str]:
     """Local doc keys the rollout read, in first-read order.
 
     Mirrors the evaluation suite's default scope="read": reader_results with source
     "local", not everything that merely surfaced in search hits. max_hop limits to hops
-    at or before a given hop number for prefix scoping.
+    at or before a given hop number for prefix scoping. Each result is keyed by its
+    locator, doc_id or title; with an index, the first of those present in it wins.
     """
     keys: list[str] = []
     seen: set[str] = set()
@@ -106,8 +111,12 @@ def read_local_doc_keys(hop_states: list[dict[str, Any]], max_hop: int | None = 
         for result in hop.get("reader_results") or []:
             if not isinstance(result, dict) or str(result.get("source") or "").lower() != "local":
                 continue
-            key = doc_key(result.get("locator") or result.get("doc_id") or result.get("title"))
-            if key and key not in seen:
+            candidates = [doc_key(result.get(field)) for field in ("locator", "doc_id", "title")]
+            candidates = [candidate for candidate in candidates if candidate]
+            if not candidates:
+                continue
+            key = next((c for c in candidates if index is not None and c in index), candidates[0])
+            if key not in seen:
                 seen.add(key)
                 keys.append(key)
     return keys
@@ -123,7 +132,7 @@ def private_qas_for_rollout(
     classifier prompt short (the cap does not guarantee the prompt fits the classifier's
     context window). Returns (qas, truncated)."""
     qas: list[dict[str, Any]] = []
-    for key in read_local_doc_keys(hop_states, max_hop=max_hop):
+    for key in read_local_doc_keys(hop_states, max_hop=max_hop, index=index):
         qas.extend(index.get(key) or [])
     if limit and len(qas) > limit:
         return qas[:limit], True

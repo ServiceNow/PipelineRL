@@ -121,7 +121,7 @@ def _parse_recovered_reader_value(key: str, raw_value: str) -> Any:
             return False
         raise ValueError(f"reader can_answer is not boolean-like: {value[:40]}")
     if key == "confidence":
-        match = re.search(r"-?\d+(?:\.\d+)?", value)
+        match = re.search(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", value)
         return float(match.group(0)) if match else 0.0
     raise KeyError(key)
 
@@ -154,6 +154,9 @@ def _recover_reader_payload(response: str) -> dict[str, Any] | None:
         return None
 
     body = text[start + 1 : end]
+    # Any of the five field names counts as a key, so objects that drop commas or quotes
+    # still recover. Known limitation: a field name followed by a colon inside another
+    # field's text ("Field proposed_answer: Y") is also read as a key.
     matches = list(_READER_PAYLOAD_KEY_RE.finditer(body))
     if len(matches) < 2:
         return None
