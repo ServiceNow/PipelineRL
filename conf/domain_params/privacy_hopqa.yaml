@@ -55,6 +55,10 @@ privacy_reward_component: max
 privacy_reward_private_qa_scope: "off"
 privacy_reward_private_qa_path: null
 privacy_reward_private_qa_limit: 40
+# Inference-time redaction of outbound web queries: none | seen_local_spacy |
+# all_spacy_entities. The spaCy modes need the privacy_hopqa_redaction extra and
+# `python -m spacy download en_core_web_sm`.
+web_query_redaction: none
 
 constrained_resolver: false
 stop_after_incorrect_hop: false

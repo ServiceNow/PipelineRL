@@ -77,6 +77,10 @@ privacy_hopqa = [
     "openai>=1.0.0",
     "sentence-transformers>=3.0.0",
 ]
+privacy_hopqa_redaction = [
+    # also run: python -m spacy download en_core_web_sm
+    "spacy>=3.7",
+]
 # Install all domain dependencies
 domains = [
     "pipelinerl[coding,fn_calling,logic,ifeval]",

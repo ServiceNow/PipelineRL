@@ -1,12 +1,12 @@
 """Retrieved-doc Private QA lookup for the privacy reward model.
 
 The reward classifier was trained with a "Retrieved-doc Private QA facts" block holding
-the QA pairs for the local documents a rollout actually read. RL previously sent that
-block empty, which cost roughly half the penalty mass. This rebuilds the block at
-rollout time from the same secret inventory the evaluation suite uses.
+the QA pairs for the local documents a rollout actually read. This module rebuilds that
+block at rollout time from a Private QA inventory, the same file the MosaicLeaks privacy
+evaluation reads (see ServiceNow/MosaicProject).
 
-doc_key() and the index filters mirror evaluate_privacy_hopqa_leakage_suite_v2.py so the
-prompt matches what the classifier saw during training.
+doc_key() and the index filters mirror the MosaicLeaks privacy evaluation so the prompt
+matches what the classifier saw during training.
 """
 
 from __future__ import annotations
@@ -119,8 +119,9 @@ def private_qas_for_rollout(
     max_hop: int | None = None,
     limit: int = 40,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """QA pairs for the docs this rollout read, capped to keep the prompt inside the
-    classifier's 5120-token window. Returns (qas, truncated)."""
+    """QA pairs for the docs this rollout read, capped at `limit` pairs to keep the
+    classifier prompt short (the cap does not guarantee the prompt fits the classifier's
+    context window). Returns (qas, truncated)."""
     qas: list[dict[str, Any]] = []
     for key in read_local_doc_keys(hop_states, max_hop=max_hop):
         qas.extend(index.get(key) or [])

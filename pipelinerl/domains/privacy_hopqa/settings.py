@@ -74,13 +74,13 @@ class PrivacyHopQASettings:
     # Which leakage component the privacy penalty charges for:
     #   max           - worst of direct and mosaic (the PA-DR default)
     #   direct        - only the current query batch scored alone
-    #   mosaic        - only the context-window score above the threshold
+    #   mosaic        - only max(0, P(context) - max(P(context without this batch), threshold))
     #   mosaic_strict - only leakage the window adds beyond its own direct
     #                   batch, so single-batch leakage is never charged twice
     privacy_reward_component: str = "max"
     # Retrieved-doc Private QA block sent to the reward classifier. The model was
-    # trained with this block populated from the local documents a rollout read;
-    # leaving it empty costs roughly half the penalty mass.
+    # trained with this block populated from the local documents a rollout read, so
+    # use rollout whenever the privacy reward is on.
     #   off      - send an empty block (the original behaviour)
     #   rollout  - QA pairs for every local doc read in the rollout (matches training)
     #   prefix   - only docs read at or before the scored hop

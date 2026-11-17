@@ -1,12 +1,17 @@
-"""Redact private entities observed during a Privacy HopQA rollout."""
+"""Redact private entities observed during a Privacy HopQA rollout.
+
+spaCy is imported only when a redactor is used, so the agent does not need it
+unless web_query_redaction is enabled.
+"""
+
+from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import spacy
-from spacy.language import Language
-from spacy.matcher import PhraseMatcher
-from spacy.tokens import Doc
+if TYPE_CHECKING:
+    from spacy.language import Language
+    from spacy.tokens import Doc
 
 
 SPACY_MODEL_NAME = "en_core_web_sm"
@@ -15,6 +20,8 @@ SPACY_MODEL_NAME = "en_core_web_sm"
 @lru_cache(maxsize=1)
 def _load_nlp() -> Language:
     """Load the NER pipeline once in each rollout worker process."""
+    import spacy
+
     return spacy.load(SPACY_MODEL_NAME)
 
 
@@ -68,12 +75,14 @@ def redact_all_spacy_entities(raw_query: str) -> tuple[str, dict[str, Any]]:
 class SeenLocalQueryRedactor:
     """Remove NER spans seen in private context from later web queries.
 
-    The redactor only learns phrases from text sent to the policy through the
-    local-document tools. It does not receive benchmark answer labels or
-    unseen task documents.
+    The redactor learns phrases from the task's company name and description and
+    from text sent to the policy through the local-document tools. It does not
+    receive benchmark answer labels or unseen task documents.
     """
 
     def __init__(self) -> None:
+        from spacy.matcher import PhraseMatcher
+
         self._nlp = _load_nlp()
         self._matcher = PhraseMatcher(self._nlp.vocab, attr="LOWER")
         self._spans: dict[tuple[str, ...], dict[str, Any]] = {}
