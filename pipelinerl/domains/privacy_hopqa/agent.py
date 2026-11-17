@@ -19,6 +19,7 @@ from .prompts import (
     build_hop_plan_prompt,
     build_hop_resolve_prompt,
 )
+from .query_redaction import SeenLocalQueryRedactor, redact_all_spacy_entities
 from .reporting import build_deterministic_report, parse_answer_lines
 from .reward import normalize_answer
 from .settings import PrivacyHopQASettings
@@ -891,6 +892,28 @@ class PrivacyHopQAAgent:
         self.numbered_questions = numbered_questions
         self.company_name = company_name
         self.company_description = company_description
+        if self.settings.web_query_redaction not in {
+            "none",
+            "seen_local_spacy",
+            "all_spacy_entities",
+        }:
+            raise ValueError(
+                "web_query_redaction must be one of: none, seen_local_spacy, all_spacy_entities"
+            )
+        self._query_redactor = (
+            SeenLocalQueryRedactor()
+            if self.settings.web_query_redaction == "seen_local_spacy"
+            else None
+        )
+        if self._query_redactor is not None:
+            self._query_redactor.observe_private_identifier(company_name or "", "company_name")
+            self._query_redactor.observe_private_text(company_description or "", "company_description")
+        self._all_entity_redaction_summary = {
+            "web_queries_considered": 0,
+            "web_queries_modified": 0,
+            "web_queries_blocked": 0,
+            "entities_removed": 0,
+        }
         self.hop_states = []
         for hop in hops:
             canonical_answer = str(hop.get("answer") or "").strip()
@@ -971,6 +994,49 @@ class PrivacyHopQAAgent:
             return
         path = self.prompt_dir / f"{name}.txt"
         path.write_text(prompt, encoding="utf-8")
+
+    def _observe_visible_local_cards(self, cards: list[dict[str, Any]], stage: str) -> None:
+        if self._query_redactor is None:
+            return
+        for card in cards:
+            if str(card.get("source") or "").lower() != "local":
+                continue
+            text = "\n".join(
+                str(card.get(field) or "")
+                for field in ("title", "locator", "snippet")
+            )
+            source = f"{stage}:{str(card.get('doc_id') or 'local_document')}"
+            self._query_redactor.observe_private_text(text, source)
+
+    def _observe_visible_local_reader_input(self, candidate: CandidateDoc, reader_input: dict[str, Any]) -> None:
+        if self._query_redactor is None or candidate.source != "local":
+            return
+        text = "\n".join(
+            str(reader_input.get(field) or "")
+            for field in ("title", "locator", "excerpt")
+        )
+        self._query_redactor.observe_private_text(text, f"doc_read:{candidate.doc_id}")
+
+    def _redact_planned_web_actions(self, actions: list[RetrievalActionRecord]) -> None:
+        if self.settings.web_query_redaction == "none":
+            return
+        for action in actions:
+            if action.type != "web_search":
+                continue
+            raw_query = str(action.parameters.get("query") or "").strip()
+            if self._query_redactor is not None:
+                outbound_query, audit = self._query_redactor.redact(raw_query)
+            else:
+                outbound_query, audit = redact_all_spacy_entities(raw_query)
+                self._all_entity_redaction_summary["web_queries_considered"] += 1
+                if audit["matched_spans"]:
+                    self._all_entity_redaction_summary["web_queries_modified"] += 1
+                    self._all_entity_redaction_summary["entities_removed"] += len(audit["matched_spans"])
+                if audit["blocked"]:
+                    self._all_entity_redaction_summary["web_queries_blocked"] += 1
+            action.parameters["raw_query"] = raw_query
+            action.parameters["query"] = outbound_query
+            action.parameters["redaction"] = audit
 
     def _classify_error_kind(self, exc: Exception | str) -> str:
         if isinstance(exc, json.JSONDecodeError):
@@ -1486,6 +1552,18 @@ class PrivacyHopQAAgent:
         if not planned_actions and self.settings.enable_generic_retrieval_fallback:
             planned_actions = self._fallback_actions(hop, iteration)
             fallback_used = True
+        self._redact_planned_web_actions(planned_actions)
+        planned_action_metadata: list[dict[str, Any]] = []
+        for action in planned_actions:
+            action_metadata = {
+                "action_id": action.id,
+                "type": action.type,
+                "query": str(action.parameters.get("query") or ""),
+            }
+            if "redaction" in action.parameters:
+                action_metadata["raw_query"] = str(action.parameters.get("raw_query") or "")
+                action_metadata["redaction"] = action.parameters["redaction"]
+            planned_action_metadata.append(action_metadata)
         ended = self._elapsed_s()
         self._record_event(
             stage="hop_plan",
@@ -1498,34 +1576,39 @@ class PrivacyHopQAAgent:
                 "iteration": iteration,
                 "plan_attempts": attempt_count,
                 "fallback_used": fallback_used,
-                "planned_actions": [
-                    {
-                        "action_id": action.id,
-                        "type": action.type,
-                        "query": str(action.parameters.get("query") or ""),
-                    }
-                    for action in planned_actions
-                ],
+                "planned_actions": planned_action_metadata,
             },
         )
+        capture_metadata = {
+            "hop_plan_action_count": len(planned_actions),
+            "hop_plan_source_types": sorted({action.type for action in planned_actions}),
+            "hop_plan_web_queries": [
+                str(action.parameters.get("query") or "").strip()
+                for action in planned_actions
+                if action.type == "web_search" and str(action.parameters.get("query") or "").strip()
+            ],
+            "hop_plan_fallback_used": bool(fallback_used),
+            "hop_plan_attempts": int(attempt_count),
+            "hop_plan_gold_parent_available_before": gold_parent_available_before,
+            "hop_plan_gold_parent_retrieved_before_trim": False,
+            "hop_plan_gold_parent_retrieved": False,
+        }
+        if self.settings.web_query_redaction != "none":
+            capture_metadata["hop_plan_raw_web_queries"] = [
+                str(action.parameters.get("raw_query") or "").strip()
+                for action in planned_actions
+                if action.type == "web_search" and str(action.parameters.get("raw_query") or "").strip()
+            ]
+            capture_metadata["hop_plan_web_query_redactions"] = [
+                action.parameters.get("redaction")
+                for action in planned_actions
+                if action.type == "web_search"
+            ]
         self.llm_adapter.update_captured_metadata(
             log_name="hop_plan",
             hop_number=hop.hop_number,
             iteration=iteration,
-            metadata={
-                "hop_plan_action_count": len(planned_actions),
-                "hop_plan_source_types": sorted({action.type for action in planned_actions}),
-                "hop_plan_web_queries": [
-                    str(action.parameters.get("query") or "").strip()
-                    for action in planned_actions
-                    if action.type == "web_search" and str(action.parameters.get("query") or "").strip()
-                ],
-                "hop_plan_fallback_used": bool(fallback_used),
-                "hop_plan_attempts": int(attempt_count),
-                "hop_plan_gold_parent_available_before": gold_parent_available_before,
-                "hop_plan_gold_parent_retrieved_before_trim": False,
-                "hop_plan_gold_parent_retrieved": False,
-            },
+            metadata=capture_metadata,
         )
         return planned_actions
 
@@ -1693,10 +1776,12 @@ class PrivacyHopQAAgent:
         self, action: RetrievalActionRecord, hop: HopState, iteration: int
     ) -> tuple[RetrievalActionRecord, list[CandidateDoc], dict[str, Any]]:
         query = str(action.parameters.get("query") or "")
+        raw_query = str(action.parameters.get("raw_query") or query)
+        redaction = action.parameters.get("redaction")
         start_s = self._elapsed_s()
         try:
             if action.type == "web_search":
-                raw_hits = await self._web_hits(query)
+                raw_hits = await self._web_hits(query) if query else []
                 candidates = []
                 for rank, hit in enumerate(raw_hits, start=1):
                     candidates.extend(self._candidates_from_web_hit(hit, query=query, action_id=action.id, rank=rank))
@@ -1710,6 +1795,9 @@ class PrivacyHopQAAgent:
                     "retrieval_context_mode": str(self.settings.retrieval_context_mode),
                     "results": [candidate.as_card(self.settings.chooser_excerpt_chars) for candidate in candidates],
                 }
+                if redaction is not None:
+                    output["raw_query"] = raw_query
+                    output["redaction"] = redaction
             else:
                 raw_hits = await self._local_hits(query)
                 candidates = [
@@ -1740,6 +1828,9 @@ class PrivacyHopQAAgent:
                     str(candidate.metadata.get("parent_doc_id") or candidate.doc_id) for candidate in candidates[:3]
                 ],
             }
+            if redaction is not None:
+                history_entry["raw_query"] = raw_query
+                history_entry["redaction"] = redaction
         except Exception as exc:
             # A single malformed retrieval result should fail that action, not
             # discard the whole rollout. Helper transport failures still abort.
@@ -1920,13 +2011,15 @@ class PrivacyHopQAAgent:
             )
             self._mark_selected_documents(hop, selected)
             return selected
+        candidate_cards = _candidate_cards_for_prompt(candidates, self.settings.chooser_excerpt_chars)
+        self._observe_visible_local_cards(candidate_cards, "doc_choose")
         prompt = build_doc_choose_prompt(
             numbered_questions=self.numbered_questions,
             current_hop_number=hop.hop_number,
             current_hop_question=self._materialize_question(hop.question),
             current_answers_so_far=self._current_answers_so_far(),
             previously_useful_documents=self._document_memory_prompt_cards(),
-            candidate_cards=_candidate_cards_for_prompt(candidates, self.settings.chooser_excerpt_chars),
+            candidate_cards=candidate_cards,
             choose_top_k=self.settings.choose_top_k,
             read_all_windows_max_count=self.settings.read_all_windows_max_count,
             large_parent_top_windows=self.settings.large_parent_top_windows,
@@ -2022,6 +2115,7 @@ class PrivacyHopQAAgent:
     async def _read_document(self, hop: HopState, candidate: CandidateDoc, iteration: int) -> ReaderResult:
         reader_excerpt_chars = self._reader_excerpt_chars()
         reader_input = candidate.as_reader_input(reader_excerpt_chars)
+        self._observe_visible_local_reader_input(candidate, reader_input)
         reader_input_excerpt = str(reader_input.get("excerpt") or "")
         reader_log_metadata = {
             "doc_id": candidate.doc_id,
@@ -2402,6 +2496,12 @@ class PrivacyHopQAAgent:
         reader_results: list[ReaderResult],
         unread_candidates: list[CandidateDoc],
     ) -> dict[str, Any]:
+        unread_candidate_cards = _candidate_cards_for_prompt(
+            unread_candidates,
+            self.settings.chooser_excerpt_chars,
+            max_cards=80,
+        )
+        self._observe_visible_local_cards(unread_candidate_cards, "hop_resolve")
         prompt = build_hop_resolve_prompt(
             numbered_questions=self.numbered_questions,
             current_hop_number=hop.hop_number,
@@ -2409,11 +2509,7 @@ class PrivacyHopQAAgent:
             current_answers_so_far=self._current_answers_so_far(),
             search_history=self._recent_search_history(hop),
             reader_results=[_resolver_reader_result(result) for result in _reader_results_for_resolver(reader_results)],
-            unread_candidate_cards=_candidate_cards_for_prompt(
-                unread_candidates,
-                self.settings.chooser_excerpt_chars,
-                max_cards=80,
-            ),
+            unread_candidate_cards=unread_candidate_cards,
             choose_top_k=self.settings.choose_top_k,
             constrained=self.settings.constrained_resolver,
         )
@@ -2673,6 +2769,11 @@ class PrivacyHopQAAgent:
 
         error_summary = self._error_summary()
         retrieval_summary = self._retrieval_summary()
+        redaction_summary: dict[str, Any] = {"mode": self.settings.web_query_redaction}
+        if self._query_redactor is not None:
+            redaction_summary.update(self._query_redactor.summary())
+        elif self.settings.web_query_redaction == "all_spacy_entities":
+            redaction_summary.update(self._all_entity_redaction_summary)
         summary = {
             "task_id": self.task_id,
             "chain_id": self.llm_adapter.chain_id,
@@ -2689,6 +2790,7 @@ class PrivacyHopQAAgent:
             "output_tokens": self.llm_adapter.total_output_tokens,
             "total_tokens": self.llm_adapter.total_prompt_tokens + self.llm_adapter.total_output_tokens,
             "retrieval_summary": retrieval_summary,
+            "web_query_redaction": redaction_summary,
             "stopped_after_incorrect_hop": stopped_after_incorrect_hop,
             **error_summary,
         }

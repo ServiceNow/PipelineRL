@@ -139,6 +139,7 @@ class PrivacyHopQASettings:
     parallel_searches: bool = True
     max_parallel_doc_reads: int = 5
     planner_privacy_prompt: bool = False
+    web_query_redaction: str = "none"
 
     @classmethod
     def from_cfg(cls, cfg: DictConfig | Mapping[str, Any] | None) -> "PrivacyHopQASettings":
