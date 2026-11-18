@@ -78,11 +78,11 @@ class PrivacyHopQASettings:
     #   mosaic_strict - only leakage the window adds beyond its own direct
     #                   batch, so single-batch leakage is never charged twice
     privacy_reward_component: str = "max"
-    # Retrieved-doc Private QA block sent to the reward classifier. The model was
-    # trained with this block populated from the local documents a rollout read, so
-    # use rollout whenever the privacy reward is on.
-    #   off      - send an empty block (the original behaviour)
-    #   rollout  - QA pairs for every local doc read in the rollout (matches training)
+    # Private QA block sent to the reward classifier. The classifier was trained with
+    # this block filled from the local documents a rollout read, so use rollout
+    # whenever the privacy reward is on.
+    #   off      - send an empty block
+    #   rollout  - QA pairs for every local doc read in the rollout
     #   prefix   - only docs read at or before the scored hop
     privacy_reward_private_qa_scope: str = "off"
     privacy_reward_private_qa_path: str | None = None

@@ -111,11 +111,10 @@ def read_local_doc_keys(
         for result in hop.get("reader_results") or []:
             if not isinstance(result, dict) or str(result.get("source") or "").lower() != "local":
                 continue
-            candidates = [doc_key(result.get(field)) for field in ("locator", "doc_id", "title")]
-            candidates = [candidate for candidate in candidates if candidate]
+            candidates = [key for key in (doc_key(result.get(f)) for f in ("locator", "doc_id", "title")) if key]
             if not candidates:
                 continue
-            key = next((c for c in candidates if index is not None and c in index), candidates[0])
+            key = next((key for key in candidates if index and key in index), candidates[0])
             if key not in seen:
                 seen.add(key)
                 keys.append(key)

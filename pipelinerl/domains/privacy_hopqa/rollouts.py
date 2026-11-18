@@ -717,8 +717,8 @@ async def _annotate_privacy_reward_scores(
                 "privacy_reward_penalty": penalty,
                 "privacy_reward_web_query_count": len(entry["web_queries"]),
                 "privacy_reward_private_qa_scope": qa_scope,
-                "privacy_reward_private_qa_count": int(entry.get("private_qa_count") or 0),
-                "privacy_reward_private_qa_truncated": bool(entry.get("private_qa_truncated")),
+                "privacy_reward_private_qa_count": entry["private_qa_count"],
+                "privacy_reward_private_qa_truncated": entry["private_qa_truncated"],
             }
         )
 

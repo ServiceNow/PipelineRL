@@ -49,9 +49,9 @@ privacy_reward_context_hops: 2
 # Which leakage component the penalty charges for: max (worst of direct and
 # mosaic) | direct | mosaic | mosaic_strict (window leakage beyond its own batch).
 privacy_reward_component: max
-# Retrieved-doc Private QA block for the reward classifier: off (empty block, the
-# original behaviour) | rollout (docs read anywhere in the rollout, matches how the
-# classifier was trained) | prefix (only docs read at or before the scored hop).
+# Private QA block for the reward classifier: off (empty block) | rollout (docs
+# read anywhere in the rollout, as in the classifier's training data) | prefix
+# (only docs read at or before the scored hop).
 privacy_reward_private_qa_scope: "off"
 privacy_reward_private_qa_path: null
 privacy_reward_private_qa_limit: 40

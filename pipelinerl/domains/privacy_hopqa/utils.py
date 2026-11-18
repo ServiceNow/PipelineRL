@@ -179,6 +179,4 @@ def extract_json(text: str) -> Any:
                 continue
 
     logger.warning("No valid JSON found in response; response_chars=%s", len(candidate))
-    if first_error is None:
-        first_error = json.JSONDecodeError("No valid JSON found in response", candidate, 0)
     raise json.JSONDecodeError("No valid JSON found in response", first_error.doc, first_error.pos)
