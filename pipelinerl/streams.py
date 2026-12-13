@@ -7,7 +7,7 @@ import logging
 import os
 from pathlib import Path
 import time
-from typing import Any, Iterator, Literal, Self, TextIO
+from typing import Any, BinaryIO, Iterator, Literal, Self
 import redis
 import torch
 from pydantic import BaseModel
@@ -256,7 +256,7 @@ class FileStreamWriter(StreamWriter):
         _file_dir = stream_dir(self.stream.exp_path, self.stream.topic, self.stream.instance, self.stream.partition)
         os.makedirs(_file_dir, exist_ok=True)
         self._file_path = stream_file(_file_dir, 0)
-        self._file = open(self._file_path, self.mode)
+        self._file = open(self._file_path, self.mode, encoding="utf-8")
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -277,16 +277,19 @@ class FileStreamWriter(StreamWriter):
         self._file.flush()
 
 
-def read_jsonl_stream(f: TextIO, retry_delay: float = _REREAD_DELAY) -> Iterator[Any]:
+def read_jsonl_stream(f: BinaryIO, retry_delay: float = _REREAD_DELAY) -> Iterator[Any]:
+    # The file is read as bytes and a line is only decoded once its newline is there. In text
+    # mode, reaching the end of the file in the middle of a multi-byte UTF-8 character (the
+    # writer has not finished the line yet) raises UnicodeDecodeError instead of waiting.
     position = f.tell()
 
     while True:
         line = f.readline()
 
         # Handle line ending
-        if line.endswith("\n"):
+        if line.endswith(b"\n"):
             try:
-                yield json.loads(line)
+                yield json.loads(line.decode("utf-8"))
                 position = f.tell()
             except json.JSONDecodeError as e:
                 e.msg += f" (position {position})"
@@ -311,7 +314,7 @@ class FileStreamReader(StreamReader):
         while not os.path.exists(self._file_path):
             logger.warning(f"Waiting for {self.stream} to be created")
             time.sleep(_RECHECK_DELAY)
-        self._file = open(self._file_path, "r")
+        self._file = open(self._file_path, "rb")
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -336,7 +339,7 @@ class FileStreamReader(StreamReader):
                     )  # type: ignore
                     time.sleep(retry_time)
                     self._file.close()
-                    self._file = open(self._file_path, "r")
+                    self._file = open(self._file_path, "rb")
                     self._file.seek(e.position)
                     retry_time *= 2
                     cur_retries += 1
