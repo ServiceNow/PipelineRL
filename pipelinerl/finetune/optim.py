@@ -5,14 +5,40 @@ from torch.optim.optimizer import Optimizer
 from transformers import Adafactor, PreTrainedModel
 
 
+def _is_norm_module(module: torch.nn.Module) -> bool:
+    """True for normalization layers, whose scale/shift parameters should not be weight-decayed.
+
+    Covers torch's built-in norms and the custom RMSNorm classes that Hugging Face models define
+    (``LlamaRMSNorm``, ``Qwen2RMSNorm``, ``Qwen3RMSNorm``, ``GemmaRMSNorm``, ``T5LayerNorm``, ...).
+    """
+    norm_types = (torch.nn.LayerNorm, torch.nn.GroupNorm, torch.nn.modules.batchnorm._BatchNorm)
+    if hasattr(torch.nn, "RMSNorm"):
+        norm_types = norm_types + (torch.nn.RMSNorm,)
+    return isinstance(module, norm_types) or type(module).__name__.lower().endswith("norm")
+
+
 def get_grouped_params(
     model: PreTrainedModel | PeftModel,
     weight_decay: float,
-    no_decay: list[str] = ["bias", "LayerNorm.weight"],
+    no_decay: tuple[str, ...] = ("bias", "LayerNorm.weight"),
 ):
+    """Split parameters into a weight-decay group and a no-decay group.
+
+    Biases and every parameter owned by a normalization module (LayerNorm, RMSNorm, ...) go into the
+    no-decay group. Matching on the module type rather than only on parameter names matters because
+    modern decoder models name their norms ``input_layernorm``, ``post_attention_layernorm``,
+    ``norm``, ``q_norm``/``k_norm``, so a ``"LayerNorm.weight"`` substring never matches them.
+    Decaying an RMSNorm gain pulls it towards 0 and shrinks the residual stream.
+    """
+    norm_param_names = {
+        f"{module_name}.{param_name}" if module_name else param_name
+        for module_name, module in model.named_modules()
+        if _is_norm_module(module)
+        for param_name, _ in module.named_parameters(recurse=False)
+    }
     params_with_wd, params_without_wd = [], []
     for n, p in model.named_parameters():
-        if any(nd in n for nd in no_decay):
+        if n in norm_param_names or any(nd in n for nd in no_decay):
             params_without_wd.append(p)
         else:
             params_with_wd.append(p)
