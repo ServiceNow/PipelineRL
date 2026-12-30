@@ -4,10 +4,11 @@ import numpy
 import orjson
 import json
 import logging
+import locale
 import os
 from pathlib import Path
 import time
-from typing import Any, Iterator, Literal, Self, TextIO
+from typing import Any, BinaryIO, Iterator, Literal, Self, TextIO
 import redis
 import torch
 from pydantic import BaseModel
@@ -277,21 +278,28 @@ class FileStreamWriter(StreamWriter):
         self._file.flush()
 
 
-def read_jsonl_stream(f: TextIO, retry_delay: float = _REREAD_DELAY) -> Iterator[Any]:
+def read_jsonl_stream(
+    f: TextIO | BinaryIO, retry_delay: float = _REREAD_DELAY, *, encoding: str = "utf-8"
+) -> Iterator[Any]:
     position = f.tell()
 
     while True:
         line = f.readline()
 
-        # Handle line ending
-        if line.endswith("\n"):
+        # Wait for a complete record before decoding bytes. A concurrent writer
+        # may have flushed only part of a multibyte UTF-8 character.
+        complete = line.endswith(b"\n") if isinstance(line, bytes) else line.endswith("\n")
+        if complete:
             try:
+                if isinstance(line, bytes):
+                    line = line.decode(encoding)
                 yield json.loads(line)
                 position = f.tell()
-            except json.JSONDecodeError as e:
-                e.msg += f" (position {position})"
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                if isinstance(e, json.JSONDecodeError):
+                    e.msg += f" (position {position})"
                 e.position = position  # type: ignore
-                raise e
+                raise
         else:
             f.seek(position)
             time.sleep(retry_delay)
@@ -311,7 +319,9 @@ class FileStreamReader(StreamReader):
         while not os.path.exists(self._file_path):
             logger.warning(f"Waiting for {self.stream} to be created")
             time.sleep(_RECHECK_DELAY)
-        self._file = open(self._file_path, "r")
+        # Match the encoding used by the existing locale-default text writer.
+        self._encoding = locale.getpreferredencoding(False)
+        self._file = open(self._file_path, "rb")
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
@@ -323,10 +333,10 @@ class FileStreamReader(StreamReader):
         max_retries = 10
         while True:
             try:
-                for line in read_jsonl_stream(self._file):
+                for line in read_jsonl_stream(self._file, encoding=self._encoding):
                     yield line
                     cur_retries = 0
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
                 # Sometimes when the stream file is being written to as the as time as we reading it,
                 # we get lines like \0x00\0x00\0x00\0x00\0x00\0x00\0x00\0x00 that break the JSON decoder.
                 # We have to reopen the file and seek to the previous position to try again.
@@ -336,7 +346,7 @@ class FileStreamReader(StreamReader):
                     )  # type: ignore
                     time.sleep(retry_time)
                     self._file.close()
-                    self._file = open(self._file_path, "r")
+                    self._file = open(self._file_path, "rb")
                     self._file.seek(e.position)
                     retry_time *= 2
                     cur_retries += 1
