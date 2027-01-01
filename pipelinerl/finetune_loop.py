@@ -619,10 +619,6 @@ def rl_finetuning_worker(
     do_optimizer_step = False
 
     time_stats = {}
-    rl_metrics = defaultdict(list)
-    lag_stats = {}
-
-    time_waiting_for_data = 0.0
 
     num_trainers = get_accelerator().state.num_processes
     num_lead_trainers = num_trainers // args.seq_parallel
@@ -636,9 +632,6 @@ def rl_finetuning_worker(
         f"{samples_per_step} samples per step, "
         f"{gradient_accumulation_passes_per_lead} gradient accumulation passes per lead trainer"
     )
-    tokens_processed = []
-    passes_took = []
-    micro_batches_size = []
     target_samples_per_lead = samples_per_lead_per_step
     target_samples = samples_per_step
     rl_config = RLConfig(**args.rl)
@@ -649,6 +642,13 @@ def rl_finetuning_worker(
         # We include time waiting for data in the step time
         if first_pass:
             first_pass = False
+            # These counters cover one optimizer step, including all accumulation passes.
+            rl_metrics = defaultdict(list)
+            lag_stats = {}
+            time_waiting_for_data = 0.0
+            tokens_processed = []
+            passes_took = []
+            micro_batches_size = []
             step_start_time = time.time()
             logger.info(f"Start step at {step_start_time}")
             if memory_debug is not None and memory_debug.should_log_step(logical_step):
@@ -906,7 +906,6 @@ def rl_finetuning_worker(
             )
 
             gathered_rl_metrics = gather_rl_metrics(rl_metrics)
-            time_waiting_for_data = 0.0
 
             average_rl_metrics = aggregate_rl_stats(gathered_rl_metrics, samples_per_step)
             ess = (
@@ -921,14 +920,7 @@ def rl_finetuning_worker(
                 }
             )
 
-            rl_metrics = defaultdict(list)
             time_stats = {}
-            lag_stats = {}
-
-            # Reset token counting for next step
-            tokens_processed = []
-            passes_took = []
-            micro_batches_size = []
 
         if len(metrics_dict):
             log_metrics(logger, training_metrics.completed_steps, metrics_dict)
